@@ -42,9 +42,9 @@
 - **🧭 Omnidirectional 4-Edge Beam**: Position your phone anywhere around your laptop. Swipe toward any bezel (left, right, top, bottom) — Drap automatically routes the light portal to the matching monitor edge.
 - **⚡ Hardware-Accelerated 60–120 FPS**: Zero rasterization lag on mobile or desktop. Pre-computed 512×1024 bilinear LUTs on Linux Cairo and pure GPU-composited CSS transforms on mobile deliver stutter-free 60Hz/120Hz V-Sync.
 - **🍃 True 0.00% Idle Overhead**: GTK4 Layer Shell listeners automatically hibernate when not actively in use, consuming zero CPU cycles in the background.
-- **🔒 Granular Device Security & Whitelisting**: Control exactly who can beam files on your Wi-Fi network. Choose between Open, Prompt, or Strict whitelist modes, and permanently trust devices with one command.
+- **🔒 Device Policy Controls**: The main mobile gateway implements Open, Prompt and Strict device settings; these are not a general LAN authentication boundary and do not cover the separate LocalSend bridge.
 - **📱 Instant Pairing**: Launch `drap qr` in your terminal to display an ANSI UTF-8 QR code for instant mobile camera pairing, or open the GTK4 GUI Control Hub.
-- **📦 Two-Way Local Transfer & LocalSend Support**: Push files directly from your Linux terminal to connected phones with `drap share <file>`, with full LocalSend v2 interoperability.
+- **📦 Two-Way Local Transfer & LocalSend Bridge**: The code provides mobile transfer and LocalSend v2 endpoints. Official cross-device LocalSend interoperability has not been certified by the offline receiver tests.
 
 ---
 
@@ -128,6 +128,35 @@ drap theme liquid               # Crystalline oceanic cyan & fluid wobble
 drap theme plasma               # High-voltage cyberpunk violet & neon lightning
 drap theme solar                # Warm golden hour amber & thermonuclear embers
 ```
+
+---
+
+## LocalSend receiver boundaries
+
+The separate Python LocalSend bridge receives into the user's Downloads
+directory. Incoming metadata must specify a single filename (not a path)
+and a nonnegative byte count. Files are staged privately until the declared
+size matches, then published without replacing existing entries; a
+successful file token cannot be replayed. Nested directory transfers are
+not accepted by this receiver. Publication uses an exclusive hard link in
+the same Downloads directory (a filesystem without hard-link support fails
+the transfer instead of overwriting). Failed or cancelled in-flight uploads
+do not publish partial data.
+
+The offline ASGI receiver tests use only synthetic filenames and temporary
+bytes, with UDP, outbound HTTP, desktop notifications and overlay calls
+disabled. Run:
+
+```bash
+python3 -m unittest discover -s tests -p test_localsend_receive.py -v
+```
+
+These tests do **not** certify official LocalSend app interoperability,
+Wayland/device operation, authentication, transport confidentiality or a
+disk quota. The separate LocalSend bridge currently listens on LAN HTTP and
+does not enforce Drap's main device whitelist or explicit receive approval.
+Do not expose it to untrusted networks; the file-write checks are not an
+authorization system.
 
 ---
 

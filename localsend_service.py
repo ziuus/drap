@@ -16,7 +16,8 @@ import shutil
 import asyncio
 import threading
 import subprocess
-from pathlib import Path
+import tempfile
+from pathlib import Path, PureWindowsPath
 from typing import Dict, Any, Optional
 
 from fastapi import FastAPI, Request, HTTPException
@@ -44,6 +45,7 @@ localsend_app.add_middleware(
 
 # Active upload sessions: sessionId -> { files: { fileId: { token, fileName, size, path } } }
 active_sessions: Dict[str, Any] = {}
+sessions_lock = threading.Lock()
 # Discovered LocalSend peers on LAN: ip -> peer_dict
 discovered_peers: Dict[str, Any] = {}
 ws_notify_callback = None
@@ -97,75 +99,139 @@ async def localsend_register(request: Request):
         pass
     return get_device_info()
 
+def receive_filename(value: Any) -> str:
+    """Accept a single file name, never a sender-supplied path."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid file name")
+    if "/" in value or "\\" in value or PureWindowsPath(value).drive or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise HTTPException(status_code=400, detail="Invalid file name")
+    try:
+        if len(os.fsencode(value)) > 255:
+            raise HTTPException(status_code=400, detail="Invalid file name")
+    except UnicodeError:
+        raise HTTPException(status_code=400, detail="Invalid file name") from None
+    return value
+
+
+def publish_received_file(temp_path: Path, filename: str) -> Path:
+    """Publish a complete file atomically without replacing any existing entry."""
+    name = Path(filename)
+    for counter in range(10001):
+        candidate = name.name if counter == 0 else f"{name.stem} ({counter}){name.suffix}"
+        dest = DOWNLOADS_DIR / candidate
+        try:
+            # Both paths are in the configured Downloads directory. The
+            # exclusive link either succeeds or leaves existing files and
+            # symlinks unchanged, including simultaneous same-name uploads.
+            os.link(temp_path, dest)
+            return dest
+        except FileExistsError:
+            continue
+    raise HTTPException(status_code=409, detail="No available destination file name")
+
+
 @localsend_app.post("/api/localsend/v2/prepare-upload")
 async def localsend_prepare_upload(request: Request):
     """LocalSend sender sends file metadata before streaming."""
-    data = await request.json()
-    files_meta = data.get("files", {})
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid upload metadata") from None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict) or not data["files"]:
+        raise HTTPException(status_code=400, detail="Invalid upload metadata")
+    files_meta = data["files"]
     sender_info = data.get("info", {})
-    sender_alias = sender_info.get("alias", "LocalSend Peer")
+    sender_alias = sender_info.get("alias", "LocalSend Peer") if isinstance(sender_info, dict) else "LocalSend Peer"
+    if not isinstance(sender_alias, str):
+        sender_alias = "LocalSend Peer"
 
     session_id = str(uuid.uuid4())
     session_files = {}
     response_files = {}
 
+    # Validate the complete batch before issuing any upload tokens.
     for file_id, file_info in files_meta.items():
-        file_name = file_info.get("fileName", "received_file")
-        file_size = file_info.get("size", 0)
+        if not isinstance(file_id, str) or not file_id or not isinstance(file_info, dict):
+            raise HTTPException(status_code=400, detail="Invalid upload metadata")
+        file_name = receive_filename(file_info.get("fileName"))
+        file_size = file_info.get("size")
+        file_type = file_info.get("fileType", "application/octet-stream")
+        if type(file_size) is not int or file_size < 0 or not isinstance(file_type, str):
+            raise HTTPException(status_code=400, detail="Invalid upload metadata")
         file_token = str(uuid.uuid4())
-        
-        # Unique destination path
-        dest_path = DOWNLOADS_DIR / file_name
-        base = dest_path.stem
-        ext = dest_path.suffix
-        counter = 1
-        while dest_path.exists():
-            dest_path = DOWNLOADS_DIR / f"{base} ({counter}){ext}"
-            counter += 1
-
         session_files[file_id] = {
             "token": file_token,
-            "fileName": dest_path.name,
-            "destPath": dest_path,
+            "fileName": file_name,
             "size": file_size,
-            "fileType": file_info.get("fileType", "application/octet-stream")
+            "fileType": file_type,
+            "state": "pending",
         }
         response_files[file_id] = file_token
 
-    active_sessions[session_id] = {
-        "sender": sender_alias,
-        "files": session_files,
-        "created_at": time.time()
-    }
+    with sessions_lock:
+        active_sessions[session_id] = {
+            "sender": sender_alias,
+            "files": session_files,
+            "created_at": time.time()
+        }
 
-    # Trigger Drooop bezel aura on desktop to indicate incoming LocalSend transfer
     trigger_overlay_bloom(0.5, sender_alias)
+    return {"sessionId": session_id, "files": response_files}
 
-    return {
-        "sessionId": session_id,
-        "files": response_files
-    }
 
 @localsend_app.post("/api/localsend/v2/upload")
 async def localsend_upload(request: Request, sessionId: str, fileId: str, token: str):
-    """Receive raw binary data stream from LocalSend app."""
-    session = active_sessions.get(sessionId)
-    if not session:
-        raise HTTPException(status_code=403, detail="Invalid sessionId")
+    """Receive declared bytes into a private temporary file, then publish."""
+    with sessions_lock:
+        session = active_sessions.get(sessionId)
+        if not session:
+            raise HTTPException(status_code=403, detail="Invalid sessionId")
+        file_entry = session["files"].get(fileId)
+        if not file_entry or file_entry["token"] != token:
+            raise HTTPException(status_code=403, detail="Invalid file token")
+        if file_entry["state"] != "pending":
+            raise HTTPException(status_code=409, detail="Upload already in progress")
+        file_entry["state"] = "uploading"
 
-    file_entry = session["files"].get(fileId)
-    if not file_entry or file_entry["token"] != token:
-        raise HTTPException(status_code=403, detail="Invalid file token")
-
-    dest_path = file_entry["destPath"]
     total_written = 0
-    with open(dest_path, "wb") as f:
-        async for chunk in request.stream():
-            f.write(chunk)
-            total_written += len(chunk)
+    temp_path = None
+    completed = False
+    try:
+        with tempfile.NamedTemporaryFile(dir=DOWNLOADS_DIR, prefix=".drap-upload-", delete=False) as f:
+            temp_path = Path(f.name)
+            async for chunk in request.stream():
+                if len(chunk) > file_entry["size"] - total_written:
+                    raise HTTPException(status_code=400, detail="Upload size does not match metadata")
+                f.write(chunk)
+                total_written += len(chunk)
+            if total_written != file_entry["size"]:
+                raise HTTPException(status_code=400, detail="Upload size does not match metadata")
+
+        with sessions_lock:
+            if active_sessions.get(sessionId) is not session:
+                raise HTTPException(status_code=409, detail="Upload cancelled")
+            dest_path = publish_received_file(temp_path, file_entry["fileName"])
+            completed = True
+            # Successful tokens cannot replay an upload. Other files in this
+            # session retain their own independent tokens.
+            session["files"].pop(fileId, None)
+            if not session["files"]:
+                active_sessions.pop(sessionId, None)
+    except OSError:
+        raise HTTPException(status_code=500, detail="Could not save received file") from None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        if not completed:
+            with sessions_lock:
+                if active_sessions.get(sessionId) is session:
+                    file_entry["state"] = "pending"
 
     sender = session.get("sender", "LocalSend")
-    filename = file_entry["fileName"]
+    filename = dest_path.name
     file_type = file_entry.get("fileType", "")
 
     # If it's a text message or small text file, copy to clipboard
@@ -198,7 +264,8 @@ async def localsend_upload(request: Request, sessionId: str, fileId: str, token:
 
 @localsend_app.post("/api/localsend/v2/cancel")
 async def localsend_cancel(sessionId: str):
-    active_sessions.pop(sessionId, None)
+    with sessions_lock:
+        active_sessions.pop(sessionId, None)
     return JSONResponse({"status": "cancelled"})
 
 def trigger_overlay_bloom(y: float, sender: str):

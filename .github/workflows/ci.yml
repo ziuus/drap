@@ -48,12 +48,16 @@ jobs:
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi uvicorn websockets requests zeroconf
+          pip install fastapi uvicorn websockets requests zeroconf httpx
 
       - name: Backend Syntax & Import Verification
         run: |
           python -m py_compile server.py
           python -m py_compile hub.py
+          python -m py_compile localsend_service.py
+
+      - name: Offline LocalSend receive safety regression
+        run: python -m unittest discover -s tests -p test_localsend_receive.py -v
 
   cli-lint:
     name: Node.js CLI Validation
