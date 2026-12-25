@@ -14,11 +14,12 @@ import socket
 import struct
 import shutil
 import asyncio
+import ipaddress
 import threading
 import subprocess
 import tempfile
 from pathlib import Path, PureWindowsPath
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Mapping, NamedTuple, FrozenSet
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
@@ -50,17 +51,64 @@ sessions_lock = threading.Lock()
 discovered_peers: Dict[str, Any] = {}
 ws_notify_callback = None
 
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
+class AdmissionPolicy(NamedTuple):
+    enabled: bool
+    bind_ip: Optional[str]
+    peers: FrozenSet[str]
+    discovery: bool
 
-LOCAL_IP = get_local_ip()
+
+DISABLED_ADMISSION = AdmissionPolicy(False, None, frozenset(), False)
+admission_policy = DISABLED_ADMISSION
+LOCAL_IP = "127.0.0.1"
+PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+))
+
+
+def private_ipv4(value: str) -> str:
+    try:
+        address = ipaddress.IPv4Address(value.strip())
+    except (ValueError, AttributeError):
+        raise ValueError("LocalSend requires explicit private IPv4 addresses") from None
+    if not any(address in network for network in PRIVATE_NETWORKS):
+        raise ValueError("LocalSend requires explicit private IPv4 addresses")
+    return str(address)
+
+
+def load_admission_policy(environ: Mapping[str, str]) -> AdmissionPolicy:
+    enabled = environ.get("DRAP_LOCALSEND_ENABLE", "0")
+    if enabled not in ("0", "1"):
+        raise ValueError("DRAP_LOCALSEND_ENABLE must be 0 or 1")
+    if enabled == "0":
+        return DISABLED_ADMISSION
+    bind_ip = private_ipv4(environ.get("DRAP_LOCALSEND_BIND", ""))
+    raw_peers = environ.get("DRAP_LOCALSEND_PEERS", "")
+    if not raw_peers:
+        raise ValueError("LocalSend requires an explicit peer allowlist")
+    peers = frozenset(private_ipv4(value) for value in raw_peers.split(","))
+    discovery = environ.get("DRAP_LOCALSEND_DISCOVERY", "0")
+    if discovery not in ("0", "1"):
+        raise ValueError("DRAP_LOCALSEND_DISCOVERY must be 0 or 1")
+    if ipaddress.IPv4Address(bind_ip).is_loopback:
+        if discovery == "1" or any(not ipaddress.IPv4Address(peer).is_loopback for peer in peers):
+            raise ValueError("Loopback LocalSend bind requires loopback peers and no discovery")
+    return AdmissionPolicy(True, bind_ip, peers, discovery == "1")
+
+
+def admitted_peer(request: Request) -> str:
+    # Trust only the actual ASGI peer. The listener explicitly disables proxy
+    # header processing; do not read X-Forwarded-For or sender metadata.
+    if not admission_policy.enabled or request.client is None:
+        raise HTTPException(status_code=403, detail="LocalSend admission required")
+    try:
+        peer = str(ipaddress.IPv4Address(request.client.host))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="LocalSend admission required") from None
+    if peer not in admission_policy.peers:
+        raise HTTPException(status_code=403, detail="LocalSend admission required")
+    return peer
+
 
 def get_device_info():
     return {
@@ -78,14 +126,15 @@ def get_device_info():
 
 # 1. LocalSend Protocol v2 Endpoints
 @localsend_app.get("/api/localsend/v2/info")
-async def localsend_info():
+async def localsend_info(request: Request):
+    admitted_peer(request)
     return get_device_info()
 
 @localsend_app.post("/api/localsend/v2/register")
 async def localsend_register(request: Request):
+    client_ip = admitted_peer(request)
     try:
         data = await request.json()
-        client_ip = request.client.host
         discovered_peers[client_ip] = {
             "alias": data.get("alias", "Unknown Device"),
             "deviceModel": data.get("deviceModel", ""),
@@ -133,6 +182,7 @@ def publish_received_file(temp_path: Path, filename: str) -> Path:
 @localsend_app.post("/api/localsend/v2/prepare-upload")
 async def localsend_prepare_upload(request: Request):
     """LocalSend sender sends file metadata before streaming."""
+    peer = admitted_peer(request)
     try:
         data = await request.json()
     except ValueError:
@@ -171,6 +221,7 @@ async def localsend_prepare_upload(request: Request):
     with sessions_lock:
         active_sessions[session_id] = {
             "sender": sender_alias,
+            "peer": peer,
             "files": session_files,
             "created_at": time.time()
         }
@@ -182,9 +233,10 @@ async def localsend_prepare_upload(request: Request):
 @localsend_app.post("/api/localsend/v2/upload")
 async def localsend_upload(request: Request, sessionId: str, fileId: str, token: str):
     """Receive declared bytes into a private temporary file, then publish."""
+    peer = admitted_peer(request)
     with sessions_lock:
         session = active_sessions.get(sessionId)
-        if not session:
+        if not session or session["peer"] != peer:
             raise HTTPException(status_code=403, detail="Invalid sessionId")
         file_entry = session["files"].get(fileId)
         if not file_entry or file_entry["token"] != token:
@@ -263,8 +315,12 @@ async def localsend_upload(request: Request, sessionId: str, fileId: str, token:
     return JSONResponse({"status": "ok"})
 
 @localsend_app.post("/api/localsend/v2/cancel")
-async def localsend_cancel(sessionId: str):
+async def localsend_cancel(request: Request, sessionId: str):
+    peer = admitted_peer(request)
     with sessions_lock:
+        session = active_sessions.get(sessionId)
+        if not session or session["peer"] != peer:
+            raise HTTPException(status_code=403, detail="Invalid sessionId")
         active_sessions.pop(sessionId, None)
     return JSONResponse({"status": "cancelled"})
 
@@ -307,6 +363,8 @@ class LocalSendDiscovery:
         self.sock = None
 
     def start(self):
+        if not admission_policy.enabled or not admission_policy.discovery:
+            raise RuntimeError("LocalSend discovery requires explicit opt-in")
         t_recv = threading.Thread(target=self._listen_loop, daemon=True)
         t_recv.start()
         t_bcast = threading.Thread(target=self._broadcast_loop, daemon=True)
@@ -321,15 +379,15 @@ class LocalSendDiscovery:
             except AttributeError:
                 pass
             self.sock.bind(('', LOCALSEND_PORT))
-            mreq = struct.pack('4sl', socket.inet_aton(MULTICAST_GROUP), socket.INADDR_ANY)
+            mreq = struct.pack('4s4s', socket.inet_aton(MULTICAST_GROUP), socket.inet_aton(LOCAL_IP))
             self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
             print(f"[LocalSend] Discovery listening on UDP {MULTICAST_GROUP}:{LOCALSEND_PORT}")
 
             while self.running:
                 data, addr = self.sock.recvfrom(4096)
                 client_ip = addr[0]
-                if client_ip == LOCAL_IP:
-                    continue  # Ignore self
+                if client_ip == LOCAL_IP or client_ip not in admission_policy.peers:
+                    continue  # Ignore self and non-admitted announcements
 
                 try:
                     msg = json.loads(data.decode('utf-8'))
@@ -367,6 +425,8 @@ class LocalSendDiscovery:
         bcast_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         bcast_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         bcast_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        bcast_sock.bind((LOCAL_IP, 0))
+        bcast_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(LOCAL_IP))
 
         while self.running:
             try:
@@ -420,17 +480,45 @@ def send_file_to_localsend_peer(target_ip: str, file_path: str, target_port: int
 
     return True
 
-def start_localsend_service():
-    discovery = LocalSendDiscovery()
-    discovery.start()
-    config = uvicorn.Config(localsend_app, host="0.0.0.0", port=LOCALSEND_PORT, log_level="warning")
+def configure_localsend_service(environ: Optional[Mapping[str, str]] = None):
+    """Construct no listener/discovery until explicit operator opt-in."""
+    global admission_policy, LOCAL_IP
+    admission_policy = DISABLED_ADMISSION
+    LOCAL_IP = "127.0.0.1"
+    with sessions_lock:
+        active_sessions.clear()
+    discovered_peers.clear()
+
+    policy = load_admission_policy(os.environ if environ is None else environ)
+    if not policy.enabled:
+        print("[LocalSend] Receive listener and discovery disabled by default.")
+        return None, None
+
+    config = uvicorn.Config(
+        localsend_app, host=policy.bind_ip, port=LOCALSEND_PORT,
+        log_level="warning", proxy_headers=False,
+    )
     server = uvicorn.Server(config)
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    print(f"[LocalSend] Full LocalSend v2 HTTP & UDP service running on port {LOCALSEND_PORT}!")
+    discovery = LocalSendDiscovery() if policy.discovery else None
+    admission_policy = policy
+    LOCAL_IP = policy.bind_ip
     return discovery, server
 
+
+def start_localsend_service():
+    discovery, server = configure_localsend_service()
+    if server is None:
+        return None, None
+    if discovery is not None:
+        discovery.start()
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    return discovery, server
+
+
 if __name__ == "__main__":
-    discovery = LocalSendDiscovery()
-    discovery.start()
-    uvicorn.run(localsend_app, host="0.0.0.0", port=LOCALSEND_PORT)
+    discovery, server = configure_localsend_service()
+    if server is not None:
+        if discovery is not None:
+            discovery.start()
+        server.run()

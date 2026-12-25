@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import socket
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,7 +40,11 @@ class LocalSendReceiveTests(unittest.TestCase):
             stub = patch.object(self.service.subprocess, name)
             stub.start()
             self.addCleanup(stub.stop)
-        self.client = TestClient(self.service.localsend_app)
+        self.service.admission_policy = self.service.load_admission_policy({
+            "DRAP_LOCALSEND_ENABLE": "1", "DRAP_LOCALSEND_BIND": "192.168.50.10",
+            "DRAP_LOCALSEND_PEERS": "192.168.50.20",
+        })
+        self.client = TestClient(self.service.localsend_app, client=("192.168.50.20", 50000))
 
     def prepare(self, entries):
         files = {fid: {"fileName": name, "size": size, "fileType": "application/octet-stream"}
@@ -160,9 +164,10 @@ class LocalSendReceiveTests(unittest.TestCase):
         service = self.service
 
         class SyntheticStream:
+            client = SimpleNamespace(host="192.168.50.20")
             async def stream(self):
                 yield b"a"
-                await service.localsend_cancel(session["sessionId"])
+                await service.localsend_cancel(self, session["sessionId"])
                 yield b"bc"
 
         async def run():
