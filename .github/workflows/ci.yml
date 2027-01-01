@@ -57,7 +57,7 @@ jobs:
           python -m py_compile localsend_service.py
 
       - name: Offline LocalSend receive safety regression
-        run: python -m unittest discover -s tests -p test_localsend_receive.py -v
+        run: python -m unittest discover -s tests -p 'test_localsend_*.py' -v
 
   cli-lint:
     name: Node.js CLI Validation

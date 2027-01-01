@@ -143,20 +143,47 @@ the same Downloads directory (a filesystem without hard-link support fails
 the transfer instead of overwriting). Failed or cancelled in-flight uploads
 do not publish partial data.
 
-The offline ASGI receiver tests use only synthetic filenames and temporary
-bytes, with UDP, outbound HTTP, desktop notifications and overlay calls
-disabled. Run:
+### Explicit LocalSend receive admission
+
+The LocalSend listener and UDP discovery are **off by default**. Importing
+the bridge does not probe the network. To configure a deliberate receiving
+session in an isolated, trusted test network, the desktop operator must
+supply all of:
+
+- `DRAP_LOCALSEND_ENABLE=1`
+- `DRAP_LOCALSEND_BIND=<this desktop's private IPv4 address>` (RFC1918 or loopback)
+- `DRAP_LOCALSEND_PEERS=<comma-separated private IPv4 peer addresses>`
+
+Missing, wildcard, public or malformed addresses fail closed without
+constructing the listener. The operator can separately opt into multicast
+discovery using `DRAP_LOCALSEND_DISCOVERY=1` on a non-loopback private bind.
+Discovery broadcasts availability on the selected interface and is not
+required by the receiver. Without that explicit flag, no discovery threads
+start. Loopback mode requires loopback peers and no discovery.
+
+Requests are admitted using the ASGI connection peer IP, not proxy headers
+or sender metadata. Prepare-upload, upload and cancellation are bound to
+that admitted sender; another allowlisted peer cannot reuse the session.
+Restart with updated configuration if the peer IP changes. This is an IPv4
+allowlist, **not cryptographic authentication or per-transfer approval**.
+The LocalSend transport remains HTTP and therefore does not provide transport
+confidentiality. Do not consider a shared LAN trustworthy merely because
+an address is private. This gate does not secure the native gateway's other
+LAN endpoints, desktop controls, or outbound LocalSend send endpoint.
+Do not expose the daemon or enable discovery on an untrusted network.
+
+The offline ASGI tests use only synthetic peer addresses, filenames and
+temporary bytes, with socket creation, outbound HTTP, desktop notifications
+and overlay calls blocked or mocked. Run:
 
 ```bash
-python3 -m unittest discover -s tests -p test_localsend_receive.py -v
+python3 -m unittest discover -s tests -p 'test_localsend_*.py' -v
 ```
 
 These tests do **not** certify official LocalSend app interoperability,
-Wayland/device operation, authentication, transport confidentiality or a
-disk quota. The separate LocalSend bridge currently listens on LAN HTTP and
-does not enforce Drap's main device whitelist or explicit receive approval.
-Do not expose it to untrusted networks; the file-write checks are not an
-authorization system.
+Wayland/device operation, cryptographic authentication, transport
+confidentiality or disk quotas. The new admission defaults are deliberately
+restrictive until an actual controlled device test can be performed.
 
 ---
 
