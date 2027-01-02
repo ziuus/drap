@@ -416,13 +416,45 @@ switch (command) {
     const val = (args[2] || "").toLowerCase();
     const configDir = path.join(process.env.HOME, ".config/drap");
     const cfgFile = path.join(configDir, "config.json");
-    if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
+    const writesConfig = (key === "liquid_glass" || key === "liquidglass" || key === "water") &&
+      ["on", "true", "enable", "1", "off", "false", "disable", "0"].includes(val);
     let currentConfig = { liquid_glass: false };
-    try {
-      if (fs.existsSync(cfgFile)) {
-        currentConfig = JSON.parse(fs.readFileSync(cfgFile, "utf-8"));
+    if (writesConfig) {
+      // Preserve the explicit on/off command's existing configuration path.
+      if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
+      try {
+        if (fs.existsSync(cfgFile)) {
+          currentConfig = JSON.parse(fs.readFileSync(cfgFile, "utf-8"));
+        }
+      } catch (e) {}
+    } else {
+      // Inspection is read-only. Missing files use the documented default;
+      // malformed values must not be reported as an actual enabled/disabled state.
+      let raw;
+      try {
+        raw = fs.readFileSync(cfgFile, "utf-8");
+      } catch (e) {
+        if (e.code !== "ENOENT") {
+          console.error("Could not read local DRAP configuration. No configuration changed.");
+          process.exitCode = 1;
+          break;
+        }
       }
-    } catch (e) {}
+      if (raw !== undefined) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) ||
+              (Object.hasOwn(parsed, "liquid_glass") && typeof parsed.liquid_glass !== "boolean")) {
+            throw new Error("Invalid configuration shape");
+          }
+          currentConfig = parsed;
+        } catch (e) {
+          console.error("Invalid DRAP configuration: expected a JSON object with an optional boolean liquid_glass. No configuration changed.");
+          process.exitCode = 1;
+          break;
+        }
+      }
+    }
 
     if (key === "liquid_glass" || key === "liquidglass" || key === "water") {
       if (val === "on" || val === "true" || val === "enable" || val === "1") {
